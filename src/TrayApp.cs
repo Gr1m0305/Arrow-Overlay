@@ -29,6 +29,9 @@ namespace ArrowOverlay
     //
     // Everything is drawn on one monitor (chosen in the tray menu), and the hotkeys only work while
     // the mouse is on it, so on other monitors they type as normal.
+    //
+    // The hotkeys (and right clicks) also only work while Clash of Clans has focus, so in every
+    // other window they type and click as normal.
     internal sealed class TrayApp : ApplicationContext
     {
         private enum Mode { None, Aiming, Placing, Placed, Calibrating }
@@ -52,6 +55,10 @@ namespace ArrowOverlay
         }
 
         private static readonly uint OwnProcessId = (uint)Process.GetCurrentProcess().Id;
+
+        // Google Play Games runs the game in its emulator, crosvm.exe, in a window named after it.
+        private const string GameTitle = "Clash of Clans";
+        private const string EmulatorProcess = "crosvm";
 
         private const byte PreviewOpacity = 128; // 50%
         private const byte FullOpacity = 255;
@@ -209,8 +216,8 @@ namespace ArrowOverlay
             return false;
         }
 
-        // Hotkeys act once per press (auto-repeat is ignored), and only while the mouse is on the
-        // overlay's monitor. Elsewhere they're left alone so they type as normal.
+        // Hotkeys act once per press (auto-repeat is ignored), and only while the game has focus and
+        // the mouse is on the overlay's monitor. Elsewhere they're left alone so they type as normal.
         private bool OnHotkey(KeyState state, bool down)
         {
             if (!down)
@@ -226,7 +233,7 @@ namespace ArrowOverlay
                 state.LastTick = now;
                 return true; // auto-repeat
             }
-            if (ModifierHeld() || !OverlayScreen.Bounds.Contains(Cursor.Position))
+            if (ModifierHeld() || !OverlayScreen.Bounds.Contains(Cursor.Position) || !GameFocused())
                 return false;
             state.Down = true;
             state.LastTick = now;
@@ -261,9 +268,49 @@ namespace ArrowOverlay
             return false;
         }
 
+        // True while the game is the focused window, or this app's own menu is (so the menu key can
+        // close the menu it opened over the game).
+        private static bool GameFocused()
+        {
+            IntPtr window = NativeMethods.GetForegroundWindow();
+            if (window == IntPtr.Zero)
+                return false;
+
+            uint processId;
+            NativeMethods.GetWindowThreadProcessId(window, out processId);
+            if (processId == OwnProcessId)
+                return true;
+
+            var text = new StringBuilder(256);
+            NativeMethods.GetWindowText(window, text, text.Capacity);
+            string title = text.ToString().Trim();
+            if (string.Equals(title, GameTitle, StringComparison.OrdinalIgnoreCase))
+                return true;
+            // Extra text around the name is only allowed in the emulator, so a browser tab or a video
+            // about the game doesn't count.
+            return title.IndexOf(GameTitle, StringComparison.OrdinalIgnoreCase) >= 0 && IsEmulator(processId);
+        }
+
+        private static bool IsEmulator(uint processId)
+        {
+            try
+            {
+                using (Process process = Process.GetProcessById((int)processId))
+                    return string.Equals(process.ProcessName, EmulatorProcess, StringComparison.OrdinalIgnoreCase);
+            }
+            catch (ArgumentException)
+            {
+                return false; // it has exited
+            }
+            catch (InvalidOperationException)
+            {
+                return false;
+            }
+        }
+
         // Unlike the other hotkeys, the delete key (Backspace by default) is only taken while there's
-        // something to delete and the mouse is on the overlay's monitor, so it still works as
-        // Backspace everywhere else.
+        // something to delete, the game has focus and the mouse is on the overlay's monitor, so it
+        // still works as Backspace everywhere else.
         private bool OnDeleteKey(bool down)
         {
             if (!down)
@@ -279,7 +326,7 @@ namespace ArrowOverlay
                 deleteKey.LastTick = now;
                 return true; // auto-repeat of a press that deleted something
             }
-            if (mode == Mode.None || ModifierHeld() || !OverlayScreen.Bounds.Contains(Cursor.Position))
+            if (mode == Mode.None || ModifierHeld() || !OverlayScreen.Bounds.Contains(Cursor.Position) || !GameFocused())
                 return false;
             deleteKey.Down = true;
             deleteKey.LastTick = now;
@@ -310,7 +357,8 @@ namespace ArrowOverlay
                 uiThread.Post(delegate { menu.Close(); }, null);
 
             ClickCapture capture = clickCapture;
-            if (button != MouseButtons.Right || capture == null || !capture.Monitor.Contains(point) || IsShellOrOwnWindow(point))
+            if (button != MouseButtons.Right || capture == null || !capture.Monitor.Contains(point)
+                || IsShellOrOwnWindow(point) || !GameFocused())
                 return false;
             uiThread.Post(delegate { OnPlaceClick(point); }, null);
             return true;
@@ -496,10 +544,11 @@ namespace ArrowOverlay
             DrawCalibration();
         }
 
-        // Esc cancels calibration. Returns true for the keys it uses so the game doesn't get them.
+        // Esc cancels calibration while the game has focus. Returns true for the keys it uses so the
+        // game doesn't get them.
         private bool OnCalibrationKey(Keys key, bool down)
         {
-            if (key != Keys.Escape)
+            if (key != Keys.Escape || !GameFocused())
                 return false;
             if (down)
                 ClearLine();
