@@ -9,23 +9,20 @@ using System.Windows.Forms;
 namespace ArrowOverlay
 {
     // Owns the tray icon, the global hotkeys and the overlay, and runs the line-placing state machine:
-    //   point 1 key   -> (Tab) a 50% dot follows the mouse (snapped to building centres with smart lock)
+    //   point 1 key   -> (Tab) a 50% dot follows the mouse
     //   point 1 again -> lock the dot in as point 1, preview a 50% line to the cursor
     //   right click   -> lock point 1, or set point 2 to fix the line at full opacity
-    //   calibrate key -> set the grid for smart lock from the village's left and right corners
-    //   swap key      -> switch between snapping to tile corners and tile centres
-    //   delete key    -> (Backspace) delete the line or cancel calibration
+    //   delete key    -> (Backspace) delete the line
     //   menu key      -> (M) open the tray menu at the mouse
     //
     // Hotkeys are ignored while Alt, Ctrl or Windows is held, so shortcuts like Alt+Tab still work.
     //
-    // Once a line (or calibration) is started, a right click does the same as the key for the current
-    // step, and is kept from the game. Left clicks always go to the game.
+    // Once a line is started, a right click does the same as the key for the current step, and is
+    // kept from the game. Left clicks always go to the game.
     //
-    // Smart lock (for Clash of Clans' Giant Arrow): point 1 snaps to the nearest building centre on
-    // a calibrated grid, and point 2 sets the arrow's path through it. Corners are where 2x2/4x4
-    // buildings are centred and tile centres where 3x3 ones are; a label at the top of the screen
-    // shows which is in use.
+    // With "Anchor to base" on, the line stays on the same spot of the base while the game is
+    // panned or zoomed: from point 1 on, ViewTracker follows the view by watching the screen, and
+    // the line's points are kept as they were on screen when it started.
     //
     // Everything is drawn on one monitor (chosen in the tray menu), and the hotkeys only work while
     // the mouse is on it, so on other monitors they type as normal.
@@ -34,7 +31,7 @@ namespace ArrowOverlay
     // other window they type and click as normal.
     internal sealed class TrayApp : ApplicationContext
     {
-        private enum Mode { None, Aiming, Placing, Placed, Calibrating }
+        private enum Mode { None, Aiming, Placing, Placed }
 
         private sealed class KeyState
         {
@@ -72,31 +69,25 @@ namespace ArrowOverlay
 
         private readonly Settings settings;
         private readonly OverlayWindow overlay;
-        private readonly OverlayWindow hud; // the snap mode label, separate so it can sit over anything
         private readonly KeyboardHook hook;
         private readonly MouseHook mouseHook;
         private readonly System.Threading.SynchronizationContext uiThread;
         private readonly NotifyIcon tray;
         private readonly ContextMenuStrip menu;
-        private readonly ToolStripMenuItem smartLockItem;
+        private readonly ToolStripMenuItem anchorItem;
         private readonly Timer previewTimer;
         private readonly Timer topmostTimer;
-        private readonly Timer hudTimer; // keeps the label up briefly after a swap
-        private readonly Timer savedTimer; // keeps a newly saved grid up briefly
         private readonly KeyState point1Key = new KeyState();
-        private readonly KeyState calibrateKey = new KeyState();
-        private readonly KeyState swapKey = new KeyState();
         private readonly KeyState deleteKey = new KeyState();
         private readonly KeyState menuKey = new KeyState();
 
         private Mode mode = Mode.None;
-        private PointF point1;
-        private Point point2;
+        private PointF point1; // the line's points as they were on screen when tracking started
+        private PointF point2;
+        private ViewMove view = ViewMove.None; // how the game's view has moved since then
+        private ViewTracker tracker; // null while the view isn't followed
+        private Rectangle gameArea; // the game's part of the screen, when point 1 was placed
         private Point lastCursor;
-        private PointF lastAim;
-        private bool smartLine;
-        private bool hasLeftCorner; // calibrating, and the village's left corner has been clicked
-        private PointF leftCorner;
         private MonitorMetrics metrics;
         private bool dialogOpen;
         private Icon trayImage;
@@ -108,38 +99,17 @@ namespace ArrowOverlay
         {
             settings = Settings.Load();
             overlay = new OverlayWindow();
-            hud = new OverlayWindow();
 
             previewTimer = new Timer { Interval = 10 };
             previewTimer.Tick += delegate { UpdatePreview(false); };
 
             topmostTimer = new Timer { Interval = 2000 };
-            topmostTimer.Tick += delegate
-            {
-                overlay.KeepOnTop();
-                hud.KeepOnTop();
-            };
+            topmostTimer.Tick += delegate { overlay.KeepOnTop(); };
             topmostTimer.Start();
 
-            hudTimer = new Timer { Interval = 2000 };
-            hudTimer.Tick += delegate
-            {
-                hudTimer.Stop();
-                UpdateHud();
-            };
-
-            savedTimer = new Timer { Interval = 2000 };
-            savedTimer.Tick += delegate
-            {
-                savedTimer.Stop();
-                if (mode == Mode.None)
-                    overlay.Hide();
-            };
-
             menu = new ContextMenuStrip();
-            smartLockItem = new ToolStripMenuItem("Smart lock", null, delegate { ToggleSmartLock(); });
-            menu.Items.Add(smartLockItem);
-            menu.Items.Add("Calibrate grid", null, delegate { StartCalibration(); });
+            anchorItem = new ToolStripMenuItem("Anchor to base", null, delegate { ToggleAnchor(); });
+            menu.Items.Add(anchorItem);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Hotkeys...", null, delegate { ShowHotkeyDialog(); });
             menu.Items.Add("Colour...", null, delegate { ShowColourDialog(); });
@@ -152,7 +122,7 @@ namespace ArrowOverlay
             {
                 foreach (ToolStripItem item in menu.Items)
                     item.Enabled = !dialogOpen || item.Text == "Exit";
-                smartLockItem.Checked = settings.SmartLock;
+                anchorItem.Checked = settings.AnchorToBase;
             };
             menu.Opened += delegate { menuOpen = true; };
             menu.Closed += delegate
@@ -194,8 +164,6 @@ namespace ArrowOverlay
                 return false; // let keys reach the open dialog
 
             KeyState hotkey = vk == settings.Point1Key ? point1Key
-                : vk == settings.CalibrateKey ? calibrateKey
-                : vk == settings.SwapKey ? swapKey
                 : vk == settings.MenuKey ? menuKey
                 : null;
             if (hotkey != null)
@@ -210,9 +178,6 @@ namespace ArrowOverlay
                     menu.Close();
                 return true;
             }
-
-            if (mode == Mode.Calibrating)
-                return OnCalibrationKey((Keys)vk, down);
             return false;
         }
 
@@ -238,19 +203,8 @@ namespace ArrowOverlay
             state.Down = true;
             state.LastTick = now;
 
-            if (state == calibrateKey)
-            {
-                if (mode == Mode.Calibrating)
-                    ClearLine(); // pressing it again cancels
-                else
-                    StartCalibration();
-            }
-            else if (state == swapKey)
-                SwapSnapMode();
-            else if (state == menuKey)
+            if (state == menuKey)
                 ToggleMenu();
-            else if (mode == Mode.Calibrating) // the point 1 key from here on
-                MarkCorner(Cursor.Position);
             else if (mode == Mode.Aiming)
                 LockPoint1(Cursor.Position);
             else
@@ -384,15 +338,13 @@ namespace ArrowOverlay
             return name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd" || name == "NotifyIconOverflowWindow";
         }
 
-        // A right click places the next point (or calibration corner) at the click.
+        // A right click places the next point at the click.
         private void OnPlaceClick(Point point)
         {
             if (mode == Mode.Aiming)
                 LockPoint1(point);
             else if (mode == Mode.Placing)
                 SetPoint2(point);
-            else if (mode == Mode.Calibrating)
-                MarkCorner(point);
         }
 
         private static bool IsHeld(KeyState state, int now)
@@ -400,33 +352,32 @@ namespace ArrowOverlay
             return state.Down && unchecked(now - state.LastTick) < StaleKeyMs;
         }
 
-        // First press of the point 1 key: a 50% dot follows the mouse, snapped with smart lock.
+        // First press of the point 1 key: a 50% dot follows the mouse.
         private void StartAiming()
         {
+            StopTracking();
             metrics = MonitorMetrics.For(OverlayScreen);
-            smartLine = settings.SmartLock && settings.Grid.IsSet;
             SetMode(Mode.Aiming);
             UpdatePreview(true);
             previewTimer.Start();
         }
 
-        // Second press (or a click): the dot becomes point 1 and the line preview starts.
+        // Second press (or a click): the dot becomes point 1 and the line preview starts. The game
+        // has focus, so its window says which part of the screen to watch.
         private void LockPoint1(Point at)
         {
-            point1 = AimPoint(at);
+            point1 = at;
+            view = ViewMove.None;
+            gameArea = GameArea(NativeMethods.GetForegroundWindow(), metrics.Bounds);
             SetMode(Mode.Placing);
+            StartTracking();
             UpdatePreview(true);
-        }
-
-        private PointF AimPoint(Point cursor)
-        {
-            return smartLine ? settings.Grid.Snap(cursor, settings.SnapCorners) : cursor;
         }
 
         // Point 2 fixes the line.
         private void SetPoint2(Point at)
         {
-            point2 = at;
+            point2 = view.Unmap(at);
             previewTimer.Stop();
             SetMode(Mode.Placed);
             Redraw();
@@ -435,6 +386,7 @@ namespace ArrowOverlay
         private void ClearLine()
         {
             previewTimer.Stop();
+            StopTracking();
             SetMode(Mode.None);
             overlay.Hide();
         }
@@ -442,9 +394,8 @@ namespace ArrowOverlay
         private void SetMode(Mode newMode)
         {
             mode = newMode;
-            bool placing = mode == Mode.Aiming || mode == Mode.Placing || mode == Mode.Calibrating;
+            bool placing = mode == Mode.Aiming || mode == Mode.Placing;
             clickCapture = placing ? new ClickCapture(OverlayScreen.Bounds) : null;
-            UpdateHud();
         }
 
         private void UpdatePreview(bool force)
@@ -454,67 +405,27 @@ namespace ArrowOverlay
                 return;
             lastCursor = cursor;
             if (mode == Mode.Placing)
-            {
                 DrawLine(cursor, PreviewOpacity);
-                return;
-            }
-            if (mode == Mode.Calibrating)
-            {
-                DrawCalibration();
-                return;
-            }
-
-            // With smart lock the whole grid is redrawn, so only do it when the dot moves.
-            PointF aim = AimPoint(cursor);
-            if (!force && aim == lastAim)
-                return;
-            lastAim = aim;
-            if (smartLine)
-                Scenes.Aiming(overlay, metrics.Bounds, settings.Grid, aim, settings.Colour, LineWidth);
             else
-                Scenes.Dot(overlay, metrics.Bounds, aim, settings.Colour, LineWidth, PreviewOpacity);
-        }
-
-        private void SwapSnapMode()
-        {
-            settings.SnapCorners = !settings.SnapCorners;
-            settings.Save();
-            hudTimer.Stop();
-            hudTimer.Start();
-            UpdateHud();
-            if (mode == Mode.Aiming)
-                UpdatePreview(true);
-        }
-
-        // The snap mode label at the top of the screen: shown while choosing point 1, and for a
-        // moment after the swap key is pressed.
-        private void UpdateHud()
-        {
-            bool show = (mode == Mode.Aiming && smartLine) || hudTimer.Enabled;
-            if (!show)
-            {
-                hud.Hide();
-                return;
-            }
-            MonitorMetrics monitor = MonitorMetrics.For(OverlayScreen);
-            Scenes.Label(hud, monitor.Bounds, settings.SnapCorners ? "Mode: 2x2/4x4" : "Mode: 3x3", monitor.Scale);
-            hud.KeepOnTop();
+                Scenes.Dot(overlay, metrics.Bounds, cursor, settings.Colour, LineWidth, PreviewOpacity);
         }
 
         private void Redraw()
         {
             if (mode == Mode.Placed)
-                DrawLine(point2, FullOpacity);
+                DrawLine(view.Map(point2), FullOpacity);
             else if (mode == Mode.Aiming || mode == Mode.Placing)
                 UpdatePreview(true);
-            else if (mode == Mode.Calibrating)
-                DrawCalibration();
         }
 
-        // Draws the line from point 1 through towards: the cursor while placing point 2, then point 2.
-        private void DrawLine(Point towards, byte opacity)
+        // Draws the line from point 1 through towards (on screen): the cursor while placing point 2,
+        // then point 2.
+        private void DrawLine(PointF towards, byte opacity)
         {
-            Scenes.Line(overlay, metrics.Bounds, point1, towards, settings.Colour, LineWidth, opacity, smartLine);
+            PointF from = view.Map(point1);
+            Scenes.Line(overlay, metrics.Bounds, from, towards, settings.Colour, LineWidth, opacity);
+            if (tracker != null)
+                tracker.Drawn(from, towards, LineWidth * 2 + 4); // covers the dot drawn when they coincide
         }
 
         private float LineWidth
@@ -522,74 +433,57 @@ namespace ArrowOverlay
             get { return settings.LineThickness * metrics.Scale; }
         }
 
-        private void ToggleSmartLock()
+        // Turned on with a line up, the line is anchored where it is now; turned off, it stays put on screen.
+        private void ToggleAnchor()
         {
-            if (!settings.SmartLock && !settings.Grid.IsSet)
-            {
-                StartCalibration(); // saving the grid turns smart lock on
-                return;
-            }
-            settings.SmartLock = !settings.SmartLock;
+            settings.AnchorToBase = !settings.AnchorToBase;
             settings.Save();
-        }
-
-        // Calibrating: click (or press the point 1 key on) the village's left corner, then its right.
-        private void StartCalibration()
-        {
-            previewTimer.Stop();
-            savedTimer.Stop();
-            metrics = MonitorMetrics.For(OverlayScreen);
-            hasLeftCorner = false;
-            SetMode(Mode.Calibrating);
-            DrawCalibration();
-        }
-
-        // Esc cancels calibration while the game has focus. Returns true for the keys it uses so the
-        // game doesn't get them.
-        private bool OnCalibrationKey(Keys key, bool down)
-        {
-            if (key != Keys.Escape || !GameFocused())
-                return false;
-            if (down)
-                ClearLine();
-            return true;
-        }
-
-        private void MarkCorner(Point at)
-        {
-            if (!hasLeftCorner)
-            {
-                leftCorner = at;
-                hasLeftCorner = true;
-                DrawCalibration();
-                previewTimer.Start(); // the grid preview stretches with the mouse to the right corner
+            if (mode != Mode.Placing && mode != Mode.Placed)
                 return;
-            }
-            if (Math.Abs(at.X - leftCorner.X) < IsoGrid.MinCornerGap)
-                return; // too close to the left corner to make a grid
-
-            previewTimer.Stop();
-            settings.Grid = IsoGrid.FromCorners(leftCorner, at);
-            settings.SmartLock = true;
-            settings.Save();
-            SetMode(Mode.None);
-
-            // Show the saved grid for a moment.
-            Scenes.Calibration(overlay, metrics.Bounds, "Grid saved", null, settings.Grid, FullOpacity,
-                settings.Colour, LineWidth, metrics.Scale);
-            savedTimer.Start();
+            point1 = view.Map(point1);
+            point2 = view.Map(point2);
+            view = ViewMove.None;
+            StopTracking();
+            StartTracking();
         }
 
-        private void DrawCalibration()
+        private void StartTracking()
         {
-            IsoGrid? preview = null;
-            Point cursor = Cursor.Position;
-            if (hasLeftCorner && Math.Abs(cursor.X - leftCorner.X) >= IsoGrid.MinCornerGap)
-                preview = IsoGrid.FromCorners(leftCorner, cursor);
-            string prompt = string.Format("Right-click the {0} corner of the village  ({1} to cancel)",
-                hasLeftCorner ? "right" : "left", KeyNames.Get(settings.DeleteKey));
-            Scenes.Calibration(overlay, metrics.Bounds, prompt, hasLeftCorner ? leftCorner : (PointF?)null, preview,
-                PreviewOpacity, settings.Colour, LineWidth, metrics.Scale);
+            if (!settings.AnchorToBase)
+                return;
+            tracker = new ViewTracker(gameArea);
+            Redraw(); // tells the tracker where the line is
+            tracker.Start((sender, move) => uiThread.Post(delegate
+            {
+                if (sender != tracker)
+                    return; // from a tracker that has since been stopped
+                view = move;
+                Redraw();
+            }, null));
+        }
+
+        private void StopTracking()
+        {
+            if (tracker == null)
+                return;
+            tracker.Dispose();
+            tracker = null;
+        }
+
+        // The game window's client area on monitor, so a windowed game's still surroundings aren't
+        // watched. The whole monitor if the window doesn't cover a good part of it.
+        private static Rectangle GameArea(IntPtr window, Rectangle monitor)
+        {
+            NativeMethods.RECT client;
+            var origin = new NativeMethods.POINT(0, 0);
+            if (NativeMethods.GetClientRect(window, out client) && NativeMethods.ClientToScreen(window, ref origin))
+            {
+                var area = new Rectangle(origin.X, origin.Y, client.Right, client.Bottom);
+                area.Intersect(monitor);
+                if (area.Width >= monitor.Width / 4 && area.Height >= monitor.Height / 4)
+                    return area;
+            }
+            return monitor;
         }
 
         // The monitor chosen in the tray menu, or the main one.
@@ -638,10 +532,7 @@ namespace ArrowOverlay
         {
             settings.Monitor = screen.DeviceName;
             settings.Save();
-            if (mode == Mode.Calibrating)
-                StartCalibration();
-            else
-                ClearLine();
+            ClearLine();
         }
 
 
@@ -747,12 +638,10 @@ namespace ArrowOverlay
         {
             previewTimer.Stop();
             topmostTimer.Stop();
-            hudTimer.Stop();
-            savedTimer.Stop();
+            StopTracking();
             hook.Dispose();
             mouseHook.Dispose();
             overlay.Dispose();
-            hud.Dispose();
             tray.Visible = false;
             tray.Dispose();
             menu.Dispose();
